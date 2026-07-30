@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Position #45 — Claim Fees</title>
+<style>
+  :root{--bg:#0a0a0b;--card:#131315;--line:#232326;--ice:#f0f0f2;--muted:#8f8f92;--green:#b8ff56;--red:#f87171;--amber:#f5a623;
+    --mono:ui-monospace,'JetBrains Mono','Cascadia Code',Consolas,monospace}
+  *{box-sizing:border-box;margin:0}
+  body{background:var(--bg);color:var(--ice);font:14px/1.5 -apple-system,'Segoe UI',Inter,system-ui,sans-serif;
+    min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+  .card{width:min(560px,100%);background:var(--card);border:1px solid var(--line);border-radius:16px;padding:26px 28px}
+  .top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px}
+  h1{font-size:19px;font-weight:650}
+  .chip{font:700 9.5px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);
+    border:1px solid var(--line);border-radius:99px;padding:4px 9px;white-space:nowrap}
+  .chip.ok{color:var(--green);border-color:rgba(184,255,86,.35);background:rgba(184,255,86,.08)}
+  .pair{font-size:15px;color:var(--muted);margin-bottom:18px}
+  .pair b{color:var(--ice)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:18px}
+  .cell{border:1px solid var(--line);border-radius:11px;padding:11px 13px}
+  .cell span{display:block;font:700 9px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:5px}
+  .cell b{font:600 14px var(--mono);word-break:break-all}
+  .fees{border:1px solid rgba(184,255,86,.25);background:rgba(184,255,86,.05);border-radius:12px;padding:15px 16px;margin-bottom:16px}
+  .fees h2{font:700 10px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--green);margin-bottom:10px}
+  .feerow{display:flex;justify-content:space-between;align-items:baseline;font-family:var(--mono)}
+  .feerow+.feerow{margin-top:6px}
+  .feerow b{font-size:19px}
+  .feerow span{color:var(--muted);font-size:12px}
+  button{width:100%;border:0;border-radius:11px;padding:13px;font:650 14px inherit;cursor:pointer;transition:filter .15s}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  #connect{background:#f3f3f3;color:#242424}
+  #claim{background:var(--green);color:#101401;margin-top:8px;display:none}
+  button:not(:disabled):hover{filter:brightness(1.06)}
+  .status{margin-top:12px;font:12px var(--mono);color:var(--muted);min-height:18px;word-break:break-all}
+  .status.err{color:var(--red)}
+  .status.ok{color:var(--green)}
+  .status a{color:var(--green)}
+  .note{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
+  .skel{color:var(--muted);font-family:var(--mono)}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="top">
+    <h1>Position <span style="font-family:var(--mono)">#45</span></h1>
+    <div style="display:flex;gap:6px">
+      <span class="chip">HyperEVM · 999</span>
+      <span class="chip" id="rangechip" style="display:none"></span>
+    </div>
+  </div>
+  <div class="pair" id="pair"><span class="skel">loading position…</span></div>
+
+  <div class="grid" id="grid" style="display:none">
+    <div class="cell"><span>Fee tier</span><b id="fee">–</b></div>
+    <div class="cell"><span>Liquidity</span><b id="liq">–</b></div>
+    <div class="cell"><span>Tick range</span><b id="range">–</b></div>
+    <div class="cell"><span>Current tick</span><b id="tick">–</b></div>
+    <div class="cell" style="grid-column:1/-1"><span>Owner</span><b id="owner" style="font-size:12px">–</b></div>
+  </div>
+
+  <div class="fees" id="fees" style="display:none">
+    <h2>Claimable fees</h2>
+    <div class="feerow"><b id="fee0">–</b><span id="sym0"></span></div>
+    <div class="feerow"><b id="fee1">–</b><span id="sym1"></span></div>
+  </div>
+
+  <button id="connect">Connect wallet</button>
+  <button id="claim">Claim fees</button>
+  <div class="status" id="status"></div>
+
+  <div class="note">
+    Reads come straight from HyperEVM RPC; the claim is a <b>collect()</b> on the position
+    manager, signed by your wallet — nothing else can move funds. Collecting also emits the
+    events that let indexers re-sync this position. Only the position owner can claim.
+  </div>
+</div>
+
+<script>
+'use strict';
+// ── config ──────────────────────────────────────────────────────────────────
+const NFPM     = '0xa57273df4ee8290673ccda787de1f03f0e27bf1c';
+const TOKEN_ID = 45n;
+const CHAIN_HEX = '0x3e7';                       // 999
+const RPC      = 'https://rpc.hyperliquid.xyz/evm';
+const EXPLORER = 'https://hyperevmscan.io';
+const MAX128   = (1n << 128n) - 1n;
+
+// ── keccak-256 (original Keccak padding, as Ethereum uses) ─────────────────
+// Hand-rolled so function selectors are DERIVED from their signatures at
+// runtime instead of hardcoded from memory; self-tested below before any
+// calldata is built.
+const keccak256 = (() => {
+  const RC=[0x1n,0x8082n,0x800000000000808an,0x8000000080008000n,0x808bn,0x80000001n,
+    0x8000000080008081n,0x8000000000008009n,0x8an,0x88n,0x80008009n,0x8000000an,
+    0x8000808bn,0x800000000000008bn,0x8000000000008089n,0x8000000000008003n,
+    0x8000000000008002n,0x8000000000000080n,0x800an,0x800000008000000an,
+    0x8000000080008081n,0x8000000000008080n,0x80000001n,0x8000000080008008n];
+  const R=[0,1,62,28,27,36,44,6,55,20,3,10,43,25,39,41,45,15,21,8,18,2,61,56,14];
+  const M=(1n<<64n)-1n;
+  const rot=(a,n)=>n===0?a:(((a<<BigInt(n))|(a>>BigInt(64-n)))&M);
+  function f(A){
+    for(let r=0;r<24;r++){
+      const C=[],D=[];
+      for(let x=0;x<5;x++)C[x]=A[x]^A[x+5]^A[x+10]^A[x+15]^A[x+20];
+      for(let x=0;x<5;x++){D[x]=C[(x+4)%5]^rot(C[(x+1)%5],1);
+        for(let y=0;y<25;y+=5)A[x+y]^=D[x];}
+      const B=new Array(25);
+      for(let x=0;x<5;x++)for(let y=0;y<5;y++)B[y+5*((2*x+3*y)%5)]=rot(A[x+5*y],R[x+5*y]);
+      for(let x=0;x<5;x++)for(let y=0;y<5;y++)
+        A[x+5*y]=B[x+5*y]^((~B[((x+1)%5)+5*y]&M)&B[((x+2)%5)+5*y]);
+      A[0]^=RC[r];
+    }
+  }
+  return (bytes)=>{ // Uint8Array -> hex (no 0x)
+    const rate=136, A=new Array(25).fill(0n);
+    const padded=new Uint8Array(Math.ceil((bytes.length+1)/rate)*rate);
+    padded.set(bytes); padded[bytes.length]^=0x01; padded[padded.length-1]^=0x80;
+    for(let off=0;off<padded.length;off+=rate){
+      for(let i=0;i<rate/8;i++){
+        let lane=0n;
+        for(let b=7;b>=0;b--)lane=(lane<<8n)|BigInt(padded[off+i*8+b]);
+        A[i]^=lane;
+      }
+      f(A);
+    }
+    let out='';
+    for(let i=0;i<4;i++){let lane=A[i];
+      for(let b=0;b<8;b++){out+=(lane&0xffn).toString(16).padStart(2,'0');lane>>=8n;}}
+    return out;
+  };
+})();
+const utf8=(s)=>new TextEncoder().encode(s);
+// SELF-TEST: refuse to run on a broken hash — a wrong selector must never
+// reach the chain.
+if(keccak256(utf8(''))!=='c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470')
+  throw (document.getElementById('status').textContent='keccak self-test FAILED — refusing to run',
+         new Error('keccak self-test failed'));
+const selector=(sig)=>'0x'+keccak256(utf8(sig)).slice(0,8);
+
+// ── minimal ABI plumbing ────────────────────────────────────────────────────
+const word=(v)=>BigInt(v).toString(16).padStart(64,'0');
+const addrWord=(a)=>a.toLowerCase().replace('0x','').padStart(64,'0');
+const hexToBig=(h)=>BigInt(h);
+const wordAt=(data,i)=>'0x'+data.slice(2+i*64,2+(i+1)*64);
+const asAddr=(w)=>'0x'+w.slice(-40);
+const asInt24=(w)=>{let v=hexToBig(w)&((1n<<24n)-1n);if(v>=(1n<<23n))v-=(1n<<24n);return v};
+
+async function rpc(method,params){
+  const provider=window.__walletReads&&window.ethereum?window.ethereum:null;
+  if(provider)return provider.request({method,params});
+  const r=await fetch(RPC,{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+  const j=await r.json();
+  if(j.error)throw new Error(j.error.message||JSON.stringify(j.error));
+  return j.result;
+}
+const ethCall=(to,data,from)=>rpc('eth_call',[{to,data,...(from?{from}:{})},'latest']);
+
+// ── formatting ──────────────────────────────────────────────────────────────
+function fmtUnits(x,dec,maxFrac=6){
+  const neg=x<0n?'-':''; if(x<0n)x=-x;
+  const base=10n**BigInt(dec);
+  const ip=(x/base).toString().replace(/\B(?=(\d{3})+(?!\d))/g,',');
+  let fp=(x%base).toString().padStart(dec,'0').slice(0,maxFrac).replace(/0+$/,'');
+  return neg+ip+(fp?'.'+fp:'');
+}
+const short=(a)=>a.slice(0,6)+'…'+a.slice(-4);
+
+// ── contract reads ──────────────────────────────────────────────────────────
+async function tokenMeta(addr){
+  let sym='?',dec=18;
+  try{
+    const s=await ethCall(addr,selector('symbol()'));
+    if(s&&s.length>=130){ // string return: offset,len,data
+      const len=Number(hexToBig(wordAt(s,1)));
+      const bytes=s.slice(2+128,2+128+len*2);
+      sym=decodeURIComponent(bytes.replace(/(..)/g,'%$1')).replace(/\0+$/,'');
+    }else if(s&&s.length===66){ // bytes32 symbol
+      sym=decodeURIComponent(s.slice(2).replace(/(00)+$/,'').replace(/(..)/g,'%$1'));
+    }
+  }catch{ sym=short(addr); }
+  try{ dec=Number(hexToBig(await ethCall(addr,selector('decimals()')))); }catch{}
+  return {sym,dec};
+}
+
+const $=(id)=>document.getElementById(id);
+const setStatus=(msg,cls='')=>{const el=$('status');el.className='status '+cls;el.innerHTML=msg};
+
+let OWNER=null, ACCOUNT=null, META0=null, META1=null;
+
+async function loadPosition(){
+  // positions(uint256) → 12 words
+  const p=await ethCall(NFPM,selector('positions(uint256)')+word(TOKEN_ID));
+  if(!p||p==='0x')throw new Error('position 45 not found on this NFPM');
+  const token0=asAddr(wordAt(p,2)), token1=asAddr(wordAt(p,3));
+  const fee=Number(hexToBig(wordAt(p,4)));
+  const tickLower=asInt24(wordAt(p,5)), tickUpper=asInt24(wordAt(p,6));
+  const liquidity=hexToBig(wordAt(p,7));
+
+  OWNER=asAddr(await ethCall(NFPM,selector('ownerOf(uint256)')+word(TOKEN_ID)));
+  [META0,META1]=await Promise.all([tokenMeta(token0),tokenMeta(token1)]);
+
+  $('pair').innerHTML=`<b>${META0.sym} / ${META1.sym}</b> · Uniswap-V3 position on <span style="font-family:var(--mono)" title="${NFPM}">${short(NFPM)}</span>`;
+  $('fee').textContent=(fee/10000)+'%';
+  $('liq').textContent=liquidity===0n?'0 (closed)':liquidity.toString().length>12
+    ? liquidity.toString().slice(0,12)+'…' : liquidity.toString();
+  $('range').textContent=`${tickLower} → ${tickUpper}`;
+  $('owner').textContent=OWNER;
+  $('owner').title=OWNER;
+  $('grid').style.display='grid';
+
+  // current tick, via factory → pool → slot0 (best-effort display)
+  try{
+    const factory=asAddr(wordAt(await ethCall(NFPM,selector('factory()')),0));
+    const pool=asAddr(wordAt(await ethCall(factory,
+      selector('getPool(address,address,uint24)')+addrWord(token0)+addrWord(token1)+word(fee)),0));
+    const s0=await ethCall(pool,selector('slot0()'));
+    const tick=asInt24(wordAt(s0,1));
+    $('tick').textContent=tick.toString();
+    const inRange=tickLower<=tick&&tick<tickUpper;
+    const chip=$('rangechip');chip.style.display='';
+    chip.textContent=inRange?'in range':'out of range';
+    chip.className='chip'+(inRange?' ok':'');
+  }catch{ $('tick').textContent='–'; }
+
+  await refreshFees();
+}
+
+async function refreshFees(){
+  // STATIC collect(max,max) from the owner — the true claimable amounts,
+  // including growth not yet checkpointed into tokensOwed. Same encoder the
+  // real transaction uses, so a good preview proves the tx calldata.
+  const data=selector('collect((uint256,address,uint128,uint128))')
+    +word(TOKEN_ID)+addrWord(OWNER)+word(MAX128)+word(MAX128);
+  const out=await ethCall(NFPM,data,OWNER);
+  const a0=hexToBig(wordAt(out,0)), a1=hexToBig(wordAt(out,1));
+  $('fee0').textContent=fmtUnits(a0,META0.dec);
+  $('fee1').textContent=fmtUnits(a1,META1.dec);
+  $('sym0').textContent=META0.sym;
+  $('sym1').textContent=META1.sym;
+  $('fees').style.display='';
+  return a0+a1;
+}
+
+// ── wallet ──────────────────────────────────────────────────────────────────
+async function ensureChain(){
+  const id=await window.ethereum.request({method:'eth_chainId'});
+  if(id===CHAIN_HEX)return;
+  try{
+    await window.ethereum.request({method:'wallet_switchEthereumChain',params:[{chainId:CHAIN_HEX}]});
+  }catch(e){
+    if(e&&(e.code===4902||String(e.message||'').includes('4902'))){
+      await window.ethereum.request({method:'wallet_addEthereumChain',params:[{
+        chainId:CHAIN_HEX,chainName:'HyperEVM',
+        nativeCurrency:{name:'HYPE',symbol:'HYPE',decimals:18},
+        rpcUrls:[RPC],blockExplorerUrls:[EXPLORER]}]});
+    }else throw e;
+  }
+}
+
+$('connect').onclick=async()=>{
+  try{
+    if(!window.ethereum){setStatus('No wallet extension found in this browser.','err');return}
+    setStatus('connecting…');
+    const accts=await window.ethereum.request({method:'eth_requestAccounts'});
+    await ensureChain();
+    ACCOUNT=accts[0].toLowerCase();
+    $('connect').textContent=short(ACCOUNT)+' connected';
+    $('connect').disabled=true;
+    const isOwner=ACCOUNT===OWNER.toLowerCase();
+    $('claim').style.display='block';
+    $('claim').disabled=!isOwner;
+    setStatus(isOwner
+      ?'You own this position — claim away.'
+      :`Connected wallet is <b>not</b> the owner (${short(OWNER)}). Claiming is disabled.`,
+      isOwner?'ok':'err');
+  }catch(e){setStatus('connect failed: '+(e.message||e),'err')}
+};
+
+$('claim').onclick=async()=>{
+  try{
+    $('claim').disabled=true;
+    await ensureChain();  // re-check right before signing
+    // recipient = the CONNECTED owner wallet, never anything else
+    const data=selector('collect((uint256,address,uint128,uint128))')
+      +word(TOKEN_ID)+addrWord(ACCOUNT)+word(MAX128)+word(MAX128);
+    setStatus('confirm in your wallet…');
+    const tx=await window.ethereum.request({method:'eth_sendTransaction',
+      params:[{from:ACCOUNT,to:NFPM,data}]});
+    const link=`<a href="${EXPLORER}/tx/${tx}" target="_blank" rel="noopener">${short(tx)}</a>`;
+    setStatus('sent '+link+' — waiting for confirmation…');
+    for(let i=0;i<60;i++){
+      await new Promise(r=>setTimeout(r,3000));
+      const rec=await rpc('eth_getTransactionReceipt',[tx]).catch(()=>null);
+      if(rec){
+        if(rec.status==='0x1'){
+          setStatus('claimed ✓ '+link,'ok');
+          await refreshFees();
+        }else setStatus('transaction reverted '+link,'err');
+        $('claim').disabled=false;
+        return;
+      }
+    }
+    setStatus('still pending '+link+' — check the explorer.','');
+    $('claim').disabled=false;
+  }catch(e){
+    setStatus('claim failed: '+(e.message||e),'err');
+    $('claim').disabled=false;
+  }
+};
+
+// ── boot ────────────────────────────────────────────────────────────────────
+loadPosition().catch(async(e)=>{
+  // direct RPC blocked (CORS/file://)? retry all reads through the wallet.
+  if(window.ethereum&&!window.__walletReads){
+    try{
+      setStatus('public RPC unreachable — retrying via your wallet…');
+      await window.ethereum.request({method:'eth_requestAccounts'});
+      await ensureChain();
+      window.__walletReads=true;
+      await loadPosition();
+      setStatus('');
+      return;
+    }catch(e2){ e=e2; }
+  }
+  $('pair').innerHTML='<span style="color:var(--red)">failed to load: '+(e.message||e)+'</span>';
+});
+</script>
+</body>
+</html>
